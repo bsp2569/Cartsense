@@ -1,135 +1,82 @@
-# CartSense — Hybrid Recommendation Engine for Quick-Commerce
+# CartSense
 
-A hybrid recommendation engine for grocery/quick-commerce, built on the real
-Instacart Market Basket Analysis dataset. Given items currently in a cart
-(or an empty cart), it recommends the next items most likely to complete
-the basket — the "frequently bought together" problem quick-commerce apps
-solve at checkout.
+Item-item recommender for grocery baskets, built on Instacart's public order data. Give it a cart (or nothing), it returns items likely to round out the basket, using co-purchase patterns from ~122k real orders.
 
-## Data
+I built this after noticing most recsys portfolio projects are movie or book recommenders on MovieLens - fine for learning the mechanics, but it doesn't show much about working with messier, more commercial data. Grocery basket data has the same core problems (implicit feedback, cold start, sparsity), but the eval story is more concrete: did we predict the item that was actually in the basket.
 
-- Source: Instacart Market Basket Analysis dataset (Kaggle, free, real anonymized data)
-- Files used: `orders.csv`, `order_products__train.csv`, `products.csv`, `aisles.csv`, `departments.csv`
+## Dataset
 
-**Honesty note on scope:** this project does not use `order_products__prior.csv`
-(the 500MB+ per-user purchase history file), so there is no real per-user
-purchase history here — only one full "train" basket per user is available.
-As a result, CartSense is framed as a **basket-completion** engine (co-purchase
-patterns across ~122K real baskets), not a user-personalization engine. This
-is a legitimate, standard recsys framing — the same approach behind
-"frequently bought together" features — not a workaround for missing data.
+[Instacart Market Basket Analysis](https://www.kaggle.com/c/instacart-market-basket-analysis) (Kaggle) — public, anonymized, ~3M grocery orders.
 
-After cleaning/filtering (min 20 basket appearances per product, min basket
-size 2): **121,856 baskets, 9,096 products** (from a raw 131,209 baskets /
-39,123 products).
+Files used: `order_products__train.csv`, `orders.csv`, `products.csv`, `aisles.csv`, `departments.csv`
+
+**What I didn't use, and why it matters:** the full dataset also ships `order_products__prior.csv` — each user's order history before their most recent order. It's 500MB+ and I didn't pull it in here. Without it there's no real per-user history, just one basket per user. That rules out actual personalization ("recommend based on what you buy"); what's left is basket completion ("given what's in the cart right now, what usually goes with it"). That's a legitimate, common recsys pattern on its own — it's literally how "frequently bought together" widgets work — but it's a narrower problem than the prior file would let you solve, and I don't want to overstate what this is.
+
+### Filtering
+
+Raw train split: 131,209 orders, 39,123 distinct products. The product frequency distribution is heavily skewed — median product appears in only 5 baskets, and 76% appear in fewer than 20. Below that, item-item similarity is mostly two products sharing a basket by coincidence, not a real pattern. So I filtered to products with at least 20 basket appearances, then dropped baskets that fell below 2 items as a result (filtering products can shrink a basket to a single item, which is no longer useful for co-purchase signal).
+
+That filtering has to run to a fixed point — removing sparse products can knock a basket under the size floor, and removing baskets can knock a product back under the frequency floor. It converges in 2-3 passes here.
+
+Result: **121,856 baskets, 9,096 products**.
+
+## Approach
+
+Three signals, blended:
+
+1. **Co-purchase similarity** — item-item cosine similarity from the basket x product incidence matrix. L2-normalizing columns first means `M.T @ M` gives cosine similarity directly, no separate similarity loop needed. This is the main signal.
+2. **Aisle/department similarity** — one-hot cosine similarity, used as a fallback for products where co-purchase data is thin even after filtering.
+3. **Popularity** — plain frequency, used for cold start (empty cart) and as a small tie-breaker in the blend.
+
+Default blend is 60% co-purchase / 25% content / 15% popularity. I set these by hand after checking recommendations against a handful of common carts (banana, milk + eggs, chips) rather than fitting them — there's no labeled "was this recommendation good" data to fit against. A cleaner version would tune these against the leave-one-out eval below instead of guessing; I didn't get to that here.
+
+One business rule sits on top of the blended score: cap recommendations per aisle (default 3), so a produce-heavy cart doesn't return ten varieties of apple. That's a diversity heuristic, not learned from data.
+
+### What I tried and dropped
+
+- `implicit` / `lightfm` for the collaborative filtering piece — both add install/build complexity (native extensions, sometimes finicky to build) for something a from-scratch sparse cosine similarity already covers at this scale (9k products). Would reach for a real ALS/BPR implementation if this needed to scale past low hundreds of thousands of items.
+- Matrix factorization (implicit ALS) — considered, but without `order_products__prior.csv` there's no user-item interaction matrix to factorize, just basket-item. Co-occurrence similarity is the more direct fit for what the data actually supports.
+
+## Evaluation
+
+Leave-one-out: for 2,000 sampled baskets, hide one item, feed the rest of the basket in as the cart, check whether the hidden item comes back in the top-k. Compared against a popularity-only baseline (always recommend whatever's most common, minus what's already in cart) so the numbers have something to be measured against.
+
+| k  | model      | precision | recall | ndcg  |
+|----|------------|-----------|--------|-------|
+| 5  | hybrid     | 0.025     | 0.127  | 0.084 |
+| 5  | popularity | 0.010     | 0.050  | 0.032 |
+| 10 | hybrid     | 0.018     | 0.179  | 0.100 |
+| 10 | popularity | 0.007     | 0.073  | 0.040 |
+| 20 | hybrid     | 0.012     | 0.242  | 0.116 |
+| 20 | popularity | 0.005     | 0.100  | 0.047 |
+
+Recall@10 and NDCG@10 are both roughly **2.5x** the popularity baseline. Precision@10 (0.018) looks low read in isolation, but with ~9,000 candidate products and one relevant item per test case, that's the expected range for this kind of task — the informative comparison is against the baseline, not the raw number.
+
+Sanity check (manual, not part of the formal eval): cart = `[Banana]` returns Organic Avocado, Large Lemon, Strawberries, Organic Baby Spinach, Seedless Red Grapes as the top 5. All produce, all plausible in the same basket as a banana. Doesn't prove correctness in any rigorous sense, but it's the kind of check that catches an obviously broken pipeline.
 
 ## Architecture
 
-```
-Instacart CSVs
-    ↓
-Data cleaning & filtering (notebooks/02_data_prep.py)
-    ↓
-Three signal sources (recsys/build_models.py):
-  1. Popularity      — global product frequency (cold-start fallback)
-  2. Co-occurrence   — item-item similarity from basket co-purchases
-                        (cosine-normalized basket-matrix.T @ basket-matrix, scipy sparse)
-  3. Content-based    — aisle/department one-hot cosine similarity
-    ↓
-Hybrid scorer (recsys/hybrid_recommender.py — CartSenseRecommender class)
-  weighted blend (default weights: 0.6 cooc / 0.25 content / 0.15 popularity)
-  + business rules: exclude items already in cart, cap recs per aisle (diversity)
-    ↓
-FastAPI backend (backend/main.py) — /recommend, /products/search, /products/{id}
-    ↓
-Streamlit frontend (frontend/app.py) — cart builder + live recommendations
-```
+raw CSVs
+-> notebooks/02_data_prep.py    (filter sparse products/baskets)
+-> recsys/build_models.py       (co-purchase + content similarity matrices)
+-> recsys/hybrid_recommender.py (blend + aisle-cap ranking)
+-> backend/main.py              (FastAPI: /recommend, /products/search, /products/{id})
+-> frontend/app.py              (Streamlit: cart builder + live recs)
 
-## Results (real, evaluated — not projected)
+`recsys/evaluate.py` runs independently against `data/processed/`, not the API — it's testing the recommender logic directly.
 
-**Basket-completion evaluation** (`recsys/evaluate.py`): hide one item from a
-real basket, check if the model recommends it back given the rest of the
-basket. Evaluated on 2,000 held-out cases (leave-one-out, seed=42).
+Everything downstream of the similarity matrices is a thin lookup layer; there's no online training or per-request recomputation. The API loads the matrices once at startup and serves off them.
 
-| Model | Precision@10 | Recall@10 | NDCG@10 |
-|---|---|---|---|
-| **CartSense (hybrid)** | 0.0179 | **0.1785** | **0.1005** |
-| Popularity-only baseline | 0.0073 | 0.0725 | 0.0397 |
-
-**Hybrid model achieves ~2.5x lift in Recall@10 and NDCG@10 over the
-popularity-only baseline.** This is an ablation study confirming the
-co-occurrence + content signals add real value over a naive popularity
-ranker, not just an unverified claim.
-
-Full K sweep (K=5, 10, 20) is written to `data/processed/evaluation_results.json`
-after running `recsys/evaluate.py`.
-
-**Sanity-checked example:** Cart = `[Banana]` → top recommendations were
-Organic Avocado, Large Lemon, Strawberries, Organic Baby Spinach, Seedless
-Red Grapes — all genuinely sensible grocery co-purchase patterns, confirmed
-against real product names via the live API.
-
-## Tech stack
-
-Python, pandas, NumPy, SciPy (sparse matrices — this is the actual
-similarity engine, no external recsys library needed), scikit-learn,
-FastAPI, Streamlit, requests, pydantic.
-
-`implicit` and `lightfm` were considered but not used — scikit-learn +
-scipy sparse matrices were sufficient and avoided install/build friction.
-
-## Project structure
-
-```
-cartsense/
-├── data/
-│   ├── raw/            # original Instacart CSVs
-│   ├── processed/      # cleaned basket_products, product metadata, eval results
-│   └── models/         # persisted similarity matrices, popularity vector, product index
-├── notebooks/
-│   └── 02_data_prep.py # cleaning/filtering pipeline
-├── recsys/
-│   ├── build_models.py       # builds the three signal sources
-│   ├── hybrid_recommender.py # CartSenseRecommender class
-│   └── evaluate.py           # leave-one-out basket-completion evaluation
-├── backend/
-│   └── main.py          # FastAPI app: /recommend, /products/search, /products/{id}
-├── frontend/
-│   └── app.py            # Streamlit cart-builder UI
-├── requirements.txt
-└── README.md
-```
-
-## Running it locally
+## Running it
 
 ```bash
 pip install -r requirements.txt
 
-# 1. Clean and filter the raw data
-python notebooks/02_data_prep.py
+python notebooks/02_data_prep.py   # filter raw data
+python recsys/build_models.py      # build similarity matrices
+python recsys/evaluate.py          # optional: reproduce the eval table above
 
-# 2. Build the recommendation signal sources
-python recsys/build_models.py
-
-# 3. (Optional) Run the evaluation harness
-python recsys/evaluate.py
-
-# 4. Start the API
-uvicorn backend.main:app --reload
-
-# 5. Start the frontend (in a separate terminal)
-streamlit run frontend/app.py
+uvicorn backend.main:app --reload  # API on :8000
+streamlit run frontend/app.py      # demo UI, separate terminal
 ```
 
-## Known limitations / honest gaps
-
-- No true per-user personalization — no purchase history data available,
-  only one basket per user in the `train` split.
-- Precision@10 (0.018) looks low in isolation — this is expected and
-  standard for basket-completion tasks with thousands of candidate
-  products. The meaningful comparison is the ~2.5x lift over baseline,
-  not the absolute number.
-- Aisle-diversity cap is a fixed hyperparameter (`aisle_cap=3`), not
-  learned or tuned.
-- No live A/B testing or online evaluation — standard limitation for
-  portfolio-scale work, not unique to CartSense.
