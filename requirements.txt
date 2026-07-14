@@ -1,0 +1,10 @@
+pandas
+numpy
+scipy
+scikit-learn
+fastapi
+uvicorn
+streamlit
+requests
+pydantic
+pyarrow
